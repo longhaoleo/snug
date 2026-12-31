@@ -268,3 +268,22 @@ struct ScreenSetRotationTests {
         #expect(!rig.journal.all.contains("mode 1 \(portrait) 永久"))
     }
 }
+
+extension ScreenSetRotationTests {
+    @Test("内建屏横屏偏好只纠正醒着的竖屏，默认保留用户方向")
+    func landscapePreference() {
+        var screen = OtherDisplay(id: 1, name: "LCD", mode: portrait, bounds: home, rotation: 90)
+        #expect(!screen.needsLandscapeRecovery)
+        screen.restoreLandscape = true
+        #expect(screen.needsLandscapeRecovery)
+        screen.rotation = 270
+        #expect(screen.needsLandscapeRecovery)
+        screen.asleep = true
+        #expect(!screen.needsLandscapeRecovery)
+        screen.asleep = false
+        for angle in [0, 180] {
+            screen.rotation = angle
+            #expect(!screen.needsLandscapeRecovery)
+        }
+    }
+}

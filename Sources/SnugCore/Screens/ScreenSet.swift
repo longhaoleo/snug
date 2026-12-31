@@ -269,6 +269,12 @@ public final class ScreenSet {
         var others = displays.otherDisplays()
         Log.info("\(change)前别的屏：\(others.isEmpty ? "没有" : others.map { "\($0.name) \($0.mode)\($0.rotation == 0 ? "" : " 转了 \($0.rotation)°")" }.joined(separator: "、"))")
         for (i, display) in others.enumerated() {
+            // 两组配置都已记住竖屏时，换屏前后角度相同。沿用转屏失败的处理，
+            // 只恢复方向，跳过竖屏下记的模式和窗口坐标。
+            if display.needsLandscapeRecovery {
+                turned[display.id] = (0, display.rotation)
+                Log.info("按横屏偏好将「\(display.name)」的恢复目标设为 0°")
+            }
             guard let turn = turned[display.id] else { continue }
             if display.rotation == turn.stuck { others[i].rotation = turn.original } else { turned[display.id] = nil }
         }
@@ -316,7 +322,7 @@ public final class ScreenSet {
         let drifted = before.others.compactMap { was in now[was.id].flatMap { $0 == was.rotation ? nil : (was, $0) } }
         if !drifted.isEmpty {
             let detail = drifted.map { was, now in "\(was.name) \(was.rotation)° → \(now)°" }.joined(separator: "、")
-            Log.info("\(change)时 macOS 把别的屏转成了它给这组屏幕记的方向（\(detail)），转回\(change)前的样子")
+            Log.info("\(change)后恢复屏幕方向（目标 → 当前：\(detail)）")
             onTopologyChange?()
             for (was, _) in drifted { await displays.rotate(was.id, to: was.rotation) }
             await timeline.sleep(Self.topologySettle)

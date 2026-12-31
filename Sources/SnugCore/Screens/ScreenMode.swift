@@ -76,6 +76,13 @@ public struct OtherDisplay: Equatable, Sendable {
     public var bounds: CGRect
     /// 转了多少度（0、90、180、270）。转了 90、270 度时，模式和 bounds 都是转过以后的宽高
     public var rotation: Int
+    /// 用户指定内建屏回到横向时，加撤屏前读到的竖屏不能用作恢复目标。
+    public var restoreLandscape = false
+
+    var needsLandscapeRecovery: Bool {
+        restoreLandscape && !asleep && (rotation == 90 || rotation == 270)
+    }
+
     /// 睡着了（Mac 锁屏后几秒显示器就睡）：这时改不了模式
     public var asleep: Bool
 

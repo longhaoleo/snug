@@ -153,9 +153,13 @@ public final class VirtualDisplayService: VirtualDisplays {
     /// 不含镜像组里的从属屏（见 Screens.standalone）。内建屏镜像到外接屏时，加屏会把外接屏拨成 800x600，
     /// 设回报「没有这个模式」，之后反把 800x600 当成原样，macOS 撤屏时自己恢复了又被拨回去（实测）。主控屏照旧记、照旧设回
     public func otherDisplays() -> [OtherDisplay] {
-        (Screens.standalone() ?? []).filter { displays[$0] == nil }.compactMap { id in
-            DisplayMode.current(id).map { OtherDisplay(id: id, name: Screens.name(of: id), mode: $0, bounds: CGDisplayBounds(id),
-                                                  rotation: DisplayRotation.current(id), asleep: CGDisplayIsAsleep(id) != 0) }
+        let landscape = UserDefaults.standard.bool(forKey: "restoreBuiltinLandscape")
+        return (Screens.standalone() ?? []).filter { displays[$0] == nil }.compactMap { id in
+            guard let mode = DisplayMode.current(id) else { return nil }
+            var display = OtherDisplay(id: id, name: Screens.name(of: id), mode: mode, bounds: CGDisplayBounds(id),
+                                       rotation: DisplayRotation.current(id), asleep: CGDisplayIsAsleep(id) != 0)
+            display.restoreLandscape = landscape && CGDisplayIsBuiltin(id) != 0
+            return display
         }
     }
 
