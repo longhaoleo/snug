@@ -71,6 +71,12 @@ public final class ScreenSet {
     private var retiring: Retiring?
     /// 远程在不在进行（会话层的结论，含断开后等重连的那段）：这期间别的屏可能处在远程用的临时模式
     private var remote = false
+    private var preferLandscape = false
+    private var candidate: (screens: [OtherDisplay], since: TimeInterval)?
+    private var desktop: (screens: [OtherDisplay], windows: [WindowKey: CGRect])?
+    private var restorePending = false
+    private var attempts = 0
+    private var generation = 0
     /// 远程中撤过屏：那时别的屏可能正处在远程用的临时模式，系统套用时连永久配置一起写了。
     /// 远程结束（UU 已经还原）、只剩常驻的屏（设为主屏的那块）、屏都醒着时，把别的屏此刻的模式写进永久配置：
     /// 系统按「这组屏幕」记模式，被写坏的正是留下的这一组
@@ -126,6 +132,14 @@ public final class ScreenSet {
         }
         if live.isEmpty, !create.isEmpty { homeMain = arrangement.origins().first { $0.value == .zero }?.key }
         if let on = displays.closedLid()?.builtin { builtin = (on, nil) }
+        // 撤屏前先处理仍在线的组合，否则下次连入时系统还会套用这组的竖屏。
+        if preferLandscape, !remote, restorePending, !retire.isEmpty,
+           let screen = displays.otherDisplays().first(where: { $0.builtin && !$0.asleep && $0.rotation != 0 }) {
+            Log.info("撤屏前将内建屏从 \(screen.rotation)° 转回 0°")
+            onTopologyChange?()
+            await displays.rotate(screen.id, to: 0)
+            await timeline.sleep(Self.topologySettle)
+        }
         var before = await surroundings(before: change)
         onTopologyChange?()
 
@@ -311,7 +325,10 @@ public final class ScreenSet {
         var skipped: Set<DisplayID> = []
         var targets: [(was: OtherDisplay, target: Int)] = []
         for was in before.others {
-            if let turn = turned[was.id], was.rotation == turn.stuck {
+            if preferLandscape && was.builtin && !was.asleep {
+                targets.append((was, 0))
+                if was.rotation != 0 { skipped.insert(was.id) }
+            } else if let turn = turned[was.id], was.rotation == turn.stuck {
                 targets.append((was, turn.original))
                 skipped.insert(was.id)
             } else {
@@ -524,16 +541,124 @@ public final class ScreenSet {
     }
 
     /// 远程在不在进行（会话层的结论）。远程结束后，远程中撤屏留下的永久配置要重写（settleDisplays）
-    func setRemote(_ on: Bool) -> Bool {
+    func setRemote(_ on: Bool, preferLandscape: Bool = false) -> Bool {
+        self.preferLandscape = preferLandscape
+        if preferLandscape, desktop?.screens.contains(where: { $0.builtin && $0.rotation != 0 }) == true { desktop = nil }
         guard on != remote else { return false }
+        generation += 1
+        candidate = nil
+        attempts = 0
+        restorePending = !on && (desktop != nil || preferLandscape)
+        if on, let saved = desktop {
+            let detail = saved.screens.map { "#\($0.id) \($0.rotation)° \($0.mode)" }.joined(separator: "、")
+            Log.info("保留远程前桌面 \(detail)，窗口 \(saved.windows.count) 个")
+        }
         remote = on
         return true
     }
 
     var isRemote: Bool { remote }
 
+    /// 远控可能先转屏、后被识别。连续稳定六秒才接受新状态，采集期间连入也不覆盖旧快照。
+    func rememberDesktop() async {
+        guard !remote, !restorePending, retiring == nil else { return }
+        let screens = displays.otherDisplays().sorted { $0.id < $1.id }
+        guard !screens.isEmpty, screens.allSatisfy({
+            !$0.asleep && turned[$0.id] == nil && (!preferLandscape || !$0.builtin || $0.rotation == 0)
+        }) else {
+            candidate = nil
+            return
+        }
+        guard let candidate, candidate.screens == screens else {
+            self.candidate = (screens, timeline.now)
+            return
+        }
+        guard timeline.now - candidate.since >= 6 else { return }
+        let stamp = generation
+        let frames = await windows.snapshot()
+        guard generation == stamp, displays.otherDisplays().sorted(by: { $0.id < $1.id }) == screens else { return }
+        let homes = frames.filter { _, frame in
+            screens.contains { $0.bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) }
+        }
+        if desktop?.screens != screens {
+            let detail = screens.map { "#\($0.id) \($0.rotation)° \($0.mode)" }.joined(separator: "、")
+            Log.info("记住稳定桌面 \(detail)，窗口 \(homes.count) 个")
+        }
+        desktop = (screens, homes)
+    }
+
+    /// 只在同一会话内匹配仍在线的屏，外接屏保持现有方向和模式。
+    private func restoreDesktop() async {
+        let stamp = generation
+        func current() -> OtherDisplay? {
+            guard stamp == generation, !remote else { return nil }
+            return displays.otherDisplays().first { $0.builtin && !$0.asleep }
+        }
+        if displays.otherDisplays().contains(where: { $0.builtin && $0.asleep }) { return }
+        let savedBuiltin = desktop?.screens.first(where: \.builtin)
+        let target = preferLandscape ? 0 : savedBuiltin?.rotation
+        attempts += 1
+        defer {
+            if generation == stamp && attempts >= 2 && restorePending {
+                Log.warn("内建屏恢复未通过复查，停止重试")
+                restorePending = false
+                desktop = nil
+            }
+        }
+        if var screen = current(), let target, savedBuiltin == nil || savedBuiltin?.id == screen.id {
+            if screen.rotation != target {
+                Log.info("远程结束，内建屏从 \(screen.rotation)° 恢复到 \(target)°")
+                onTopologyChange?()
+                await displays.rotate(screen.id, to: target)
+                await timeline.sleep(Self.topologySettle)
+                guard let rotated = current(), rotated.id == screen.id, rotated.rotation == target else { return }
+                screen = rotated
+            }
+            if let saved = savedBuiltin, !screen.mode.isSame(as: saved.mode) {
+                onTopologyChange?()
+                await displays.setMode(screen.id, saved.mode, permanently: false)
+            }
+        }
+        await timeline.sleep(Self.topologySettle)
+        guard generation == stamp, !remote else { return }
+        let final = displays.otherDisplays()
+        if let screen = current(), let target {
+            guard screen.rotation == target else { return }
+            if let savedBuiltin, savedBuiltin.id == screen.id, !screen.mode.isSame(as: savedBuiltin.mode) { return }
+        }
+        if let saved = desktop {
+            var was: [DisplayID: CGRect] = [:]
+            var at: [DisplayID: CGRect] = [:]
+            for old in saved.screens {
+                guard let now = final.first(where: { $0.id == old.id && $0.builtin == old.builtin && $0.name == old.name }),
+                      !now.asleep, now.rotation == old.rotation, old.bounds.size == now.bounds.size,
+                      now.mode.isSame(as: old.mode) else { continue }
+                was[old.id] = old.bounds
+                at[old.id] = now.bounds
+            }
+            let eligible = saved.windows.filter { _, frame in
+                was.values.contains { $0.contains(CGPoint(x: frame.midX, y: frame.midY)) }
+            }
+            let homes = Self.following(eligible, from: was, to: at)
+            let existing = await windows.snapshot()
+            guard generation == stamp, displays.otherDisplays() == final else { return }
+            let placed = placedWindows()
+            let wanted = homes.filter { existing[$0.key] != nil && !placed.contains($0.key) }
+            await windows.restore(wanted, except: placed)
+            let actual = await windows.snapshot()
+            let missed = wanted.filter { actual[$0.key]?.matches($0.value) != true }.count
+            Log.info("复查 \(at.count)/\(saved.screens.count) 块屏，核对窗口 \(wanted.count)/\(saved.windows.count) 个，位置或尺寸未恢复 \(missed) 个")
+            guard missed == 0 else { return }
+        }
+        guard generation == stamp, displays.otherDisplays() == final else { return }
+        let detail = final.map { "#\($0.id) \($0.rotation)° \($0.mode)" }.joined(separator: "、")
+        Log.info("远程结束已复查桌面 \(detail)")
+        if !preferLandscape { desktop = nil }
+        restorePending = false
+    }
+
     /// 有没有善后要做：撤掉的屏还没下线，远程中撤过屏、永久配置要重写，或合着盖时要看着内建屏
-    var owesSettling: Bool { retiring != nil || persistOwed || builtin != nil }
+    var owesSettling: Bool { restorePending || retiring != nil || persistOwed || builtin != nil }
 
     /// 合着盖时内建屏没了就开回来；撤掉的屏真下线了，就放回窗口、设回别的屏；
     /// 远程中撤过屏的，远程结束、屏都醒着时把别的屏此刻的模式写进永久配置
@@ -544,6 +669,10 @@ public final class ScreenSet {
             retiring = nil
             Log.info("撤掉的屏 \(r.displays.map { "#\($0)" }.joined(separator: "、")) 下线了")
             await settle(r.before, after: "撤屏", permanently: r.permanently)
+        }
+        if restorePending && !remote {
+            await restoreDesktop()
+            guard !restorePending else { return }
         }
         // 内建屏正被关着时列不到它，等它回来再写
         guard persistOwed, !remote, builtin?.missingSince == nil, live.keys.allSatisfy(isResident) else { return }

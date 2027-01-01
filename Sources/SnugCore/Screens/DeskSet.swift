@@ -96,6 +96,11 @@ public final class DeskSet {
         }
     }
 
+    /// 在现有的核对周期里采样，避免和撤屏、搬窗口交错。
+    public func rememberDesktop() {
+        lane.runCoalesced("desktop") { await self.screens.rememberDesktop() }
+    }
+
     // MARK: 要哪些屏
 
     /// 此刻要哪些屏（ScreenPlan 的结论）。变了才动：新的建出来，不要的先放回窗口再撤，型号变了的在线换比例，模式变了的放回窗口再换。
@@ -610,8 +615,8 @@ public final class DeskSet {
     }
 
     /// 远程在不在进行（会话层的结论）。远程结束后，远程中撤屏留下的永久配置要重写（settleDisplays）
-    public func setRemote(_ on: Bool) {
-        guard screens.setRemote(on), !on else { return }
+    public func setRemote(_ on: Bool, preferLandscape: Bool = false) {
+        guard screens.setRemote(on, preferLandscape: preferLandscape), !on else { return }
         lane.run { await self.endSession() }
         settleDisplays()
     }

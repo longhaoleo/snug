@@ -157,6 +157,9 @@ final class AppController: Sendable {
             desks.verifyPlacement()
             desks.checkReturns()
             desks.settleDisplays()
+            if !session.inEpisode && state.accessibilityTrusted && !state.previewing {
+                desks.rememberDesktop()
+            }
             refreshScreenRecording()
         }
         // 推流只有一路画面（UU 一次只让一台设备控制，V12），在推哪块屏看这次远程的归属方
@@ -173,7 +176,7 @@ final class AppController: Sendable {
             desks.setWishes([])
         }
         applyPlan()
-        desks.setRemote(session.inEpisode)
+        desks.setRemote(session.inEpisode, preferLandscape: UserDefaults.standard.bool(forKey: "restoreBuiltinLandscape"))
         // Mac 自己的屏跟着远程进场、退场（Snug 的屏跟着屏的建撤，见 desksChanged）
         if !transitions.isEmpty { syncGestures() }
         state.update(\.connection, session.isConnected ? .connected : (session.inEpisode ? .reconnecting : .idle))
