@@ -176,7 +176,7 @@ final class AppController: Sendable {
             desks.setWishes([])
         }
         applyPlan()
-        desks.setRemote(session.inEpisode, preferLandscape: UserDefaults.standard.bool(forKey: "restoreBuiltinLandscape"))
+        desks.setRemote(session.inEpisode)
         // Mac 自己的屏跟着远程进场、退场（Snug 的屏跟着屏的建撤，见 desksChanged）
         if !transitions.isEmpty { syncGestures() }
         state.update(\.connection, session.isConnected ? .connected : (session.inEpisode ? .reconnecting : .idle))

@@ -616,8 +616,8 @@ public final class DeskSet {
     }
 
     /// 远程在不在进行（会话层的结论）。远程结束后，远程中撤屏留下的永久配置要重写（settleDisplays）
-    public func setRemote(_ on: Bool, preferLandscape: Bool = false) {
-        guard screens.setRemote(on, preferLandscape: preferLandscape), !on else { return }
+    public func setRemote(_ on: Bool) {
+        guard screens.setRemote(on), !on else { return }
         lane.run { await self.endSession() }
         settleDisplays()
     }

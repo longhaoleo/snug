@@ -71,7 +71,6 @@ public final class ScreenSet {
     private var retiring: Retiring?
     /// 远程在不在进行（会话层的结论，含断开后等重连的那段）：这期间别的屏可能处在远程用的临时模式
     private var remote = false
-    private var preferLandscape = false
     private var candidate: (screens: [OtherDisplay], since: TimeInterval)?
     private var visible: [WindowKey: CGRect]?
     private var nextAudit: TimeInterval = 0
@@ -134,14 +133,6 @@ public final class ScreenSet {
         }
         if live.isEmpty, !create.isEmpty { homeMain = arrangement.origins().first { $0.value == .zero }?.key }
         if let on = displays.closedLid()?.builtin { builtin = (on, nil) }
-        // 撤屏前先处理仍在线的组合，否则下次连入时系统还会套用这组的竖屏。
-        if preferLandscape, !remote, restorePending, !retire.isEmpty,
-           let screen = displays.otherDisplays().first(where: { $0.builtin && !$0.asleep && $0.rotation != 0 }) {
-            Log.info("撤屏前将内建屏从 \(screen.rotation)° 转回 0°")
-            onTopologyChange?()
-            await displays.rotate(screen.id, to: 0)
-            await timeline.sleep(Self.topologySettle)
-        }
         var before = await surroundings(before: change)
         onTopologyChange?()
 
@@ -322,9 +313,7 @@ public final class ScreenSet {
         }
     }
 
-    /// 方向也按「这组屏幕」记，屏幕组合一变就套用（PR #97：远控把内建屏转成竖的、断开时再转回来，Snug 的屏在这中间建、撤，两次就记到了两组名下）。转着的时候系统只列出那个方向的模式，
-    /// 原来的模式设不回去，所以先转回来；转回来后系统自己用回原来的模式（12-28 用外接屏实测）。
-    /// 内建屏从竖屏回到横屏时不再转回竖屏，避免把远控留下的竖屏扩散到另一组屏幕配置；交回这次模式与窗口快照不能复用的屏
+    /// 方向按远控前保存的每块屏幕分别恢复。显示器组合切换时，macOS 可能再次套用旧方向，因此恢复后还要复查。
     private func restoreRotations(_ before: Surroundings, after change: String) async -> Set<DisplayID> {
         func rotations() -> [DisplayID: Int] {
             Dictionary(displays.otherDisplays().map { ($0.id, $0.rotation) }, uniquingKeysWith: { first, _ in first })
@@ -332,10 +321,7 @@ public final class ScreenSet {
         var skipped: Set<DisplayID> = []
         var targets: [(was: OtherDisplay, target: Int)] = []
         for was in before.others {
-            if preferLandscape && was.builtin && !was.asleep {
-                targets.append((was, 0))
-                if was.rotation != 0 { skipped.insert(was.id) }
-            } else if let turn = turned[was.id], was.rotation == turn.stuck {
+            if let turn = turned[was.id], was.rotation == turn.stuck {
                 targets.append((was, turn.original))
                 skipped.insert(was.id)
             } else {
@@ -344,20 +330,14 @@ public final class ScreenSet {
             }
         }
         let now = rotations()
-        var accepted: [(was: OtherDisplay, now: Int)] = []
         var drifted: [(was: OtherDisplay, target: Int, now: Int)] = []
         for (was, target) in targets {
             guard let current = now[was.id], current != target else { continue }
             if Self.keepLandscape(was: was, target: target, now: current) {
-                accepted.append((was, current))
                 skipped.insert(was.id)
             } else {
                 drifted.append((was, target, current))
             }
-        }
-        if !accepted.isEmpty {
-            let detail = accepted.map { "\($0.was.name) \($0.was.rotation)° → \($0.now)°" }.joined(separator: "、")
-            Log.info("\(change)后内建屏已回到横屏（\(detail)），不再转回竖屏")
         }
         if !drifted.isEmpty {
             let detail = drifted.map { "\($0.was.name) \($0.target)° → \($0.now)°" }.joined(separator: "、")
@@ -380,13 +360,13 @@ public final class ScreenSet {
         return skipped
     }
 
-    /// 内建屏目标为竖屏、换屏后已经回到横屏：不再按远控留下的竖屏转回去
-    private static func keepLandscape(was: OtherDisplay, target: Int, now: Int) -> Bool {
-        was.builtin && isPortrait(target) && !isPortrait(now)
-    }
-
     private static func isPortrait(_ rotation: Int) -> Bool {
         rotation == 90 || rotation == 270
+    }
+
+    /// 远控前记录的是竖屏，系统在切换显示器组合时已经回到横屏时，保留系统当前的横屏状态。
+    private static func keepLandscape(was: OtherDisplay, target: Int, now: Int) -> Bool {
+        was.builtin && isPortrait(target) && !isPortrait(now)
     }
 
     /// 摆回别的屏的算盘：别的屏归位、让位的新屏、因重叠或断连保留系统位置的屏各归各，提交时合并成一次排布
@@ -548,14 +528,12 @@ public final class ScreenSet {
     }
 
     /// 远程在不在进行（会话层的结论）。远程结束后，远程中撤屏留下的永久配置要重写（settleDisplays）
-    func setRemote(_ on: Bool, preferLandscape: Bool = false) -> Bool {
-        self.preferLandscape = preferLandscape
-        if preferLandscape, desktop?.screens.contains(where: { $0.builtin && $0.rotation != 0 }) == true { desktop = nil }
+    func setRemote(_ on: Bool) -> Bool {
         guard on != remote else { return false }
         generation += 1
         invalidateDesktop()
         attempts = 0
-        restorePending = !on && (desktop != nil || preferLandscape)
+        restorePending = !on && desktop != nil
         if on, let saved = desktop {
             let detail = saved.screens.map { "#\($0.id) \($0.rotation)° \($0.mode)" }.joined(separator: "、")
             Log.info("保留远程前桌面 \(detail)，窗口 \(saved.windows.count) 个")
@@ -580,7 +558,7 @@ public final class ScreenSet {
         if framesOnScreen == visible, timeline.now < nextAudit { return }
         let screens = displays.otherDisplays().sorted { $0.id < $1.id }
         guard !screens.isEmpty, screens.allSatisfy({
-            !$0.asleep && turned[$0.id] == nil && (!preferLandscape || !$0.builtin || $0.rotation == 0)
+            !$0.asleep && turned[$0.id] == nil
         }) else {
             candidate = nil
             return
@@ -613,7 +591,7 @@ public final class ScreenSet {
         }
         if displays.otherDisplays().contains(where: { $0.builtin && $0.asleep }) { return }
         let savedBuiltin = desktop?.screens.first(where: \.builtin)
-        let target = preferLandscape ? 0 : savedBuiltin?.rotation
+        let target = savedBuiltin?.rotation
         attempts += 1
         defer {
             if generation == stamp && attempts >= 2 && restorePending {
@@ -686,7 +664,7 @@ public final class ScreenSet {
         if !moved.isEmpty { Log.warn("部分窗口未能确认恢复，停止重试") }
         let detail = final.map { "#\($0.id) \($0.rotation)° \($0.mode)" }.joined(separator: "、")
         Log.info("远程结束已复查桌面 \(detail)")
-        if !preferLandscape { desktop = nil }
+        desktop = nil
         restorePending = false
     }
 
