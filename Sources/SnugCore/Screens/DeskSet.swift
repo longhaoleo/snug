@@ -593,6 +593,7 @@ public final class DeskSet {
     /// 屏幕配置变了（插拔外接屏、系统改模式、Snug 自己换档、撤掉的屏真下线了）：过一会儿检查各块屏还是不是该用的那一档、
     /// 窗口还铺不铺满；撤屏没办完的接着办
     public func displaysChanged() {
+        screens.invalidateDesktop()
         settleDisplays()
         guard desks.values.contains(where: { screens.display($0.id) != nil }) else { return }
         recheckGeneration += 1

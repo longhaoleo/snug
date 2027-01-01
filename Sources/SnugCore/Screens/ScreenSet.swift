@@ -73,6 +73,8 @@ public final class ScreenSet {
     private var remote = false
     private var preferLandscape = false
     private var candidate: (screens: [OtherDisplay], since: TimeInterval)?
+    private var visible: [WindowKey: CGRect]?
+    private var nextAudit: TimeInterval = 0
     private var desktop: (screens: [OtherDisplay], windows: [WindowKey: CGRect])?
     private var restorePending = false
     private var attempts = 0
@@ -312,7 +314,12 @@ public final class ScreenSet {
         }
         let left = before.others.filter { skipped.contains($0.id) }.map(\.bounds)
         let homes = before.windows.filter { window in !left.contains { $0.contains(CGPoint(x: window.value.midX, y: window.value.midY)) } }
-        await windows.restore(Self.following(homes, from: was, to: at), except: placedWindows())
+        let targets = Self.following(homes, from: was, to: at)
+        if restorePending && !remote {
+            await restoreDesktop(including: targets)
+        } else {
+            await windows.restore(targets, except: placedWindows())
+        }
     }
 
     /// 方向也按「这组屏幕」记，屏幕组合一变就套用（PR #97：远控把内建屏转成竖的、断开时再转回来，Snug 的屏在这中间建、撤，两次就记到了两组名下）。转着的时候系统只列出那个方向的模式，
@@ -546,7 +553,7 @@ public final class ScreenSet {
         if preferLandscape, desktop?.screens.contains(where: { $0.builtin && $0.rotation != 0 }) == true { desktop = nil }
         guard on != remote else { return false }
         generation += 1
-        candidate = nil
+        invalidateDesktop()
         attempts = 0
         restorePending = !on && (desktop != nil || preferLandscape)
         if on, let saved = desktop {
@@ -559,9 +566,18 @@ public final class ScreenSet {
 
     var isRemote: Bool { remote }
 
+    func invalidateDesktop() {
+        visible = nil
+        candidate = nil
+    }
+
     /// 远控可能先转屏、后被识别。连续稳定六秒才接受新状态，采集期间连入也不覆盖旧快照。
     func rememberDesktop() async {
         guard !remote, !restorePending, retiring == nil else { return }
+        let stamp = generation
+        let framesOnScreen = await windows.visibleFrames()
+        guard stamp == generation else { return }
+        if framesOnScreen == visible, timeline.now < nextAudit { return }
         let screens = displays.otherDisplays().sorted { $0.id < $1.id }
         guard !screens.isEmpty, screens.allSatisfy({
             !$0.asleep && turned[$0.id] == nil && (!preferLandscape || !$0.builtin || $0.rotation == 0)
@@ -574,9 +590,8 @@ public final class ScreenSet {
             return
         }
         guard timeline.now - candidate.since >= 6 else { return }
-        let stamp = generation
         let frames = await windows.snapshot()
-        guard generation == stamp, displays.otherDisplays().sorted(by: { $0.id < $1.id }) == screens else { return }
+        guard generation == stamp, self.candidate?.since == candidate.since, displays.otherDisplays().sorted(by: { $0.id < $1.id }) == screens else { return }
         let homes = frames.filter { _, frame in
             screens.contains { $0.bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) }
         }
@@ -584,11 +599,13 @@ public final class ScreenSet {
             let detail = screens.map { "#\($0.id) \($0.rotation)° \($0.mode)" }.joined(separator: "、")
             Log.info("记住稳定桌面 \(detail)，窗口 \(homes.count) 个")
         }
+        visible = framesOnScreen
+        nextAudit = timeline.now + 30
         desktop = (screens, homes)
     }
 
     /// 只在同一会话内匹配仍在线的屏，外接屏保持现有方向和模式。
-    private func restoreDesktop() async {
+    private func restoreDesktop(including recent: [WindowKey: CGRect] = [:]) async {
         let stamp = generation
         func current() -> OtherDisplay? {
             guard stamp == generation, !remote else { return nil }
@@ -626,11 +643,15 @@ public final class ScreenSet {
             guard screen.rotation == target else { return }
             if let savedBuiltin, savedBuiltin.id == screen.id, !screen.mode.isSame(as: savedBuiltin.mode) { return }
         }
+        var targets = recent
         if let saved = desktop {
             var was: [DisplayID: CGRect] = [:]
             var at: [DisplayID: CGRect] = [:]
             for old in saved.screens {
-                guard let now = final.first(where: { $0.id == old.id && $0.builtin == old.builtin && $0.name == old.name }),
+                // 编号可能随插拔改变。只有两边的序列号都唯一才跨编号匹配。
+                let matches = final.filter { $0.builtin == old.builtin && $0.name == old.name && $0.serial == old.serial }
+                let unique = old.serial != 0 && matches.count == 1 && saved.screens.filter { $0.serial == old.serial }.count == 1
+                guard let now = matches.first(where: { $0.id == old.id || unique }),
                       !now.asleep, now.rotation == old.rotation, old.bounds.size == now.bounds.size,
                       now.mode.isSame(as: old.mode) else { continue }
                 was[old.id] = old.bounds
@@ -639,18 +660,30 @@ public final class ScreenSet {
             let eligible = saved.windows.filter { _, frame in
                 was.values.contains { $0.contains(CGPoint(x: frame.midX, y: frame.midY)) }
             }
-            let homes = Self.following(eligible, from: was, to: at)
-            let existing = await windows.snapshot()
+            targets.merge(Self.following(eligible, from: was, to: at)) { _, original in original }
+            Log.info("复查 \(at.count)/\(saved.screens.count) 块屏，匹配远控前窗口 \(eligible.count)/\(saved.windows.count) 个")
+        }
+        let existing = await windows.snapshot()
+        guard generation == stamp, displays.otherDisplays() == final else { return }
+        let placed = placedWindows()
+        var moved = targets.filter { existing[$0.key]?.matches($0.value) == false && !placed.contains($0.key) }
+        let count = moved.count
+        for _ in 0..<2 where !moved.isEmpty {
             guard generation == stamp, displays.otherDisplays() == final else { return }
-            let placed = placedWindows()
-            let wanted = homes.filter { existing[$0.key] != nil && !placed.contains($0.key) }
-            await windows.restore(wanted, except: placed)
-            let actual = await windows.snapshot()
-            let missed = wanted.filter { actual[$0.key]?.matches($0.value) != true }.count
-            Log.info("复查 \(at.count)/\(saved.screens.count) 块屏，核对窗口 \(wanted.count)/\(saved.windows.count) 个，位置或尺寸未恢复 \(missed) 个")
-            guard missed == 0 else { return }
+            await windows.restore(moved, except: placed)
+            await timeline.sleep(Self.topologySettle)
+            for (key, frame) in moved {
+                guard generation == stamp else { return }
+                if let now = await windows.look(key) {
+                    if now.frame.matches(frame) || now.minimized || now.fullScreen { moved[key] = nil }
+                } else if !(await windows.exists(key)) {
+                    moved[key] = nil
+                }
+            }
         }
         guard generation == stamp, displays.otherDisplays() == final else { return }
+        Log.info("需要移动 \(count) 个窗口，未恢复 \(moved.count) 个")
+        if !moved.isEmpty { Log.warn("部分窗口未能确认恢复，停止重试") }
         let detail = final.map { "#\($0.id) \($0.rotation)° \($0.mode)" }.joined(separator: "、")
         Log.info("远程结束已复查桌面 \(detail)")
         if !preferLandscape { desktop = nil }
